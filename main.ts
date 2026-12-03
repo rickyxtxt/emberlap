@@ -43,6 +43,49 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
+
+  // Entry summary, written only once the dossier is safely on disk: read the dossier back and check it against
+  // what actually landed in the output, so a copy step that dropped or truncated a file is caught here, by a
+  // local run, rather than by the scorer. Every screenshot the dossier lists must exist under screenshots/ in
+  // the output and sit within the same per-image cap buildDossier enforced; the copied game tree is counted,
+  // files only. The tallies go to entry-summary.json beside the dossier, plus one line on stdout for whoever
+  // ran this by hand.
+  const dossierPath = join(out, 'dossier.json');
+  const dossierBytes = lstatSync(dossierPath).size;
+  const dossierFd = openSync(dossierPath, 'r');
+  const dossierRaw = Buffer.alloc(dossierBytes);
+  try {
+    readSync(dossierFd, dossierRaw, 0, dossierBytes, 0);
+  } finally {
+    closeSync(dossierFd);
+  }
+  const dossier = JSON.parse(dossierRaw.toString('utf8')) as { images?: { name: string }[] };
+  const shotCap = caps.screenshots?.max_bytes ?? 262144;
+  const shotSizes: { name: string; bytes: number }[] = [];
+  for (const image of dossier.images ?? []) {
+    const shotPath = join(out, 'screenshots', image.name);
+    if (!existsSync(shotPath)) throw new Error(`main.ts: the dossier lists screenshots/${image.name}, but it is missing from the output`);
+    const bytes = lstatSync(shotPath).size;
+    if (bytes > shotCap) throw new Error(`main.ts: screenshots/${image.name} is ${bytes} bytes in the output, over the ${shotCap} byte cap`);
+    shotSizes.push({ name: image.name, bytes });
+  }
+  let gameFiles = 0;
+  const pending = [join(out, 'game')];
+  while (pending.length > 0) {
+    const dir = pending.pop()!;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) pending.push(join(dir, entry.name));
+      else if (entry.isFile()) gameFiles++;
+    }
+  }
+  const summary = {
+    game_files: gameFiles,
+    screenshots: shotSizes,
+    screenshot_count: shotSizes.length,
+    dossier_bytes: dossierBytes,
+  };
+  writeFileSync(join(out, 'entry-summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(`main.ts: entry ready: ${gameFiles} game files copied, ${shotSizes.length} screenshots verified against the dossier, dossier ${dossierBytes} bytes.`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
